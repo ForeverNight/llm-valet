@@ -1,6 +1,6 @@
 # llm-valet — Roadmap
 
-Last updated: 2026-05-02 (v1.0.0 tagged and published to PyPI)
+Last updated: 2026-11-18 (llama.cpp service control is opt-in in tree; v1.0.0 remains the shipped release)
 
 ---
 
@@ -66,11 +66,15 @@ Priorities and version numbers for post-v1.0 work will be set after v1.0 ships. 
 | Linux platform testing + CI | systemd user service; LinuxResourceCollector hardware validation |
 | Windows platform testing + CI | Windows Service (sc.exe); WindowsResourceCollector + WMI hardware validation |
 | Windows config ACL enforcement | icacls — chmod(0600) is macOS/Linux only |
+| Windows user service for llama.cpp | Task Scheduler or equivalent. `sc create` needs elevation and stays out |
 
 ### Additional providers
 
+llama.cpp is implemented in this tree as `provider: llamacpp` (`llm_valet/providers/llamacpp.py`). It controls a llama-server router over HTTP. It is not part of the shipped v1.0.0 release, and the default provider is still `ollama`. Single-model llama-server processes are detected and refused for pause and resume.
+
 | Provider | Notes |
 |---|---|
+| llama.cpp | In tree. Router mode only. Opt-in user unit on macOS and Linux (`llama_manage_service`, default false). Windows service install is not in this tree. Not a released version bump |
 | MLX (Apple Silicon) | mlx-lm — runs models natively on M-series without Ollama; macOS-only |
 | LM Studio | OpenAI-compatible REST API; LLMProvider ABC already supports it |
 | vLLM | Primarily Linux/server; depends on Linux platform validation first |

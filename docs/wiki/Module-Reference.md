@@ -1,6 +1,6 @@
 # Module Reference
 
-> **Applies to `v1.0.0`** — updated 2026-05-02
+> **Applies to `v1.0.0`** — updated 2026-11-18. llama.cpp router support and the provider-neutral service manager are in tree and are not a new release.
 
 Public interfaces for every module in llm-valet. Internal helpers (prefixed `_`) are omitted unless they are part of a documented contract.
 
@@ -76,8 +76,9 @@ FastAPI dependency injected via `Auth = Annotated[None, Depends(require_api_key)
 | POST | `/pause/force` | Yes | Force-evict model by killing runner processes then `keep_alive=0` |
 | POST | `/resume` | Yes | Manual resume — pre-warm model (rate-limited: 2s cooldown) |
 | GET | `/models` | Yes | List all locally available models |
-| POST | `/load` | Yes | Load a specific model; unloads current model first if different |
-| DELETE | `/models/{model_name}` | Yes | Delete a model from local storage |
+| POST | `/load` | Yes | Load a specific model; unloads current model first if different. `num_ctx` is ignored for llama.cpp |
+| DELETE | `/models?model=` | Yes | Delete a model. Use this when the id contains `/` |
+| DELETE | `/models/{model_name}` | Yes | Delete a slash-free model name. Kept for existing clients |
 | POST | `/models/pull` | Yes | Pull model from registry; requires 5 GB free disk (rate-limited: 5s) |
 | POST | `/start` | Yes | Full service start via svcmgr; returns immediately (rate-limited: 3s) |
 | POST | `/stop` | Yes | Graceful service shutdown via svcmgr; returns immediately (rate-limited: 3s) |
@@ -163,6 +164,14 @@ class Settings:
     port: int = 8765
     provider: str = "ollama"
     ollama_url: str = "http://127.0.0.1:11434"
+    llama_url: str = "http://127.0.0.1:9931"
+    llama_server_bin: str | None = None
+    llama_models_dir: str | None = None
+    llama_api_key: str = ""
+    llama_ctx_size: int | None = None
+    llama_n_gpu_layers: int | None = None
+    llama_memory_margin_mib: int = 1024
+    llama_manage_service: bool = False
     model_name: str | None = None
     api_key: str = ""
     key_acknowledged: bool = False
@@ -176,8 +185,16 @@ class Settings:
 |-------|------|---------|-------------|
 | `host` | `str` | `"127.0.0.1"` | Bind address. Use `"0.0.0.0"` for LAN access (requires `api_key`) |
 | `port` | `int` | `8765` | Listen port |
-| `provider` | `str` | `"ollama"` | Provider name; only `"ollama"` is supported in v1.0 |
+| `provider` | `str` | `"ollama"` | `"ollama"` (default) or `"llamacpp"`. Unknown names fail in `_build_provider` |
 | `ollama_url` | `str` | `"http://127.0.0.1:11434"` | Ollama base URL; validated to localhost or RFC1918 only (T6) |
+| `llama_url` | `str` | `"http://127.0.0.1:9931"` | llama-server base URL. Same SSRF rules as `ollama_url`. Ignored unless `provider` is `llamacpp` |
+| `llama_server_bin` | `str \| None` | `None` | Existing `llama-server` file. Invalid paths are ignored. `None` uses `PATH` |
+| `llama_models_dir` | `str \| None` | `None` | Existing directory passed as `--models-dir`. Paths containing `..` are rejected |
+| `llama_api_key` | `str` | `""` | Bearer token for llama-server. Not valet's `api_key`. Never logged |
+| `llama_ctx_size` | `int \| None` | `None` | `--ctx-size` at router start. Integer `>= 512`, or omit the flag |
+| `llama_n_gpu_layers` | `int \| None` | `None` | `--n-gpu-layers` at router start. Integer `>= 0`, or omit the flag |
+| `llama_memory_margin_mib` | `int` | `1024` | `--models-memory-margin` in MiB. `0` omits the flag, and memory fields stay null |
+| `llama_manage_service` | `bool` | `False` | When true, macOS and Linux write a valet-owned user unit and start/stop through it. Windows logs and still spawns. A non-bool is ignored |
 | `model_name` | `str \| None` | `None` | Default model for pause/resume; `None` uses the currently loaded model |
 | `api_key` | `str` | `""` | API key for LAN access; empty disables all non-localhost requests |
 | `key_acknowledged` | `bool` | `False` | True after first-run setup flow completes |
@@ -243,16 +260,24 @@ class ProviderStatus:
     memory_used_mb: int | None
     size_vram_mb: int | None = None
     loaded_context_length: int | None = None
+    server_role: str | None = None
+    models_autoload: bool | None = None
+    memory_supported: bool | None = None
 ```
 
 | Field | Type | Description |
 |-------|------|-------------|
 | `running` | `bool` | True if the provider process is reachable |
-| `model_loaded` | `bool` | True if a model is currently resident in memory |
+| `model_loaded` | `bool` | True if a model is currently resident in memory. For llama.cpp, loaded or loading. Sleeping is not loaded |
 | `model_name` | `str \| None` | Name of the loaded model, or `None` if none loaded |
-| `memory_used_mb` | `int \| None` | Total memory used by the loaded model in MB (from `/api/ps size`) |
-| `size_vram_mb` | `int \| None` | VRAM portion of model memory in MB (Ollama `/api/ps size_vram`) |
-| `loaded_context_length` | `int \| None` | Active context window in tokens (Ollama `/api/ps context_length`) |
+| `memory_used_mb` | `int \| None` | Total memory used by the loaded model in MB. Ollama uses `/api/ps size`. llama.cpp sums `memory.effective` when the router reports it |
+| `size_vram_mb` | `int \| None` | VRAM portion of model memory in MB (Ollama `/api/ps size_vram`, or llama.cpp devices whose kind is `device`) |
+| `loaded_context_length` | `int \| None` | Active context window in tokens |
+| `server_role` | `str \| None` | llama-server `"router"` or `"instance"`. Null for Ollama |
+| `models_autoload` | `bool \| None` | llama-server router autoload flag. Null when the server does not report it |
+| `memory_supported` | `bool \| None` | True when a llama.cpp catalog entry includes a `memory` object |
+
+Ollama leaves `server_role`, `models_autoload`, and `memory_supported` null.
 
 ### `ModelInfo`
 
@@ -268,6 +293,8 @@ class ModelInfo:
 
 ```python
 class LLMProvider(ABC):
+    def validate_model_name(self, name: str) -> bool: ...
+
     @abstractmethod
     async def start(self) -> bool: ...
 
@@ -302,7 +329,9 @@ class LLMProvider(ABC):
     async def pull_model(self, model_name: str) -> bool: ...
 ```
 
-All methods return `bool` where `True` indicates success. `status()` returns a `ProviderStatus` that callers must not cache — it reflects live provider state at call time. `health_check()` is a lightweight liveness probe (no model state, 5s timeout); `status()` is a heavier call that includes model metadata via `/api/ps`.
+All methods return `bool` where `True` indicates success. `status()` returns a `ProviderStatus` that callers must not cache — it reflects live provider state at call time. `health_check()` is a lightweight liveness probe (no model state, 5s timeout); `status()` is a heavier call that includes model metadata.
+
+`validate_model_name()` is concrete. The default accepts the Ollama alphabet `^[a-zA-Z0-9:._-]{1,200}$`. `api.py` calls the live provider and returns 422 when it rejects the name. llama.cpp overrides it.
 
 ---
 
@@ -374,6 +403,70 @@ async def load_model(self, model_name: str, num_ctx: int | None = None) -> bool
 Serialized by `_load_lock` (asyncio.Lock) — concurrent `/load` calls are queued, not raced. Sequence: unload current model via `keep_alive: 0` if a different model is loaded, then pre-warm the new model via `keep_alive: -1`. Updates `_model_name` and `_last_loaded_model` on success.
 
 `num_ctx` overrides Ollama's default context window. Must be `>= 512` if provided; silently ignored if below that floor.
+
+---
+
+## `llm_valet/providers/llamacpp.py`
+
+### `LlamaCppProvider`
+
+HTTP client for a llama-server process that was started in router mode (no model argument). Valet does not install the llama.cpp binary. Start and stop use `svcmgr/profiles/llamacpp.py`. `llama_manage_service` defaults to false, which spawns a detached process on loopback and signals it on stop. True writes only the valet unit on macOS and Linux.
+
+```python
+class LlamaCppProvider(LLMProvider):
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:9931",
+        model_name: str | None = None,
+        api_key: str = "",
+        server_bin: str | None = None,
+        models_dir: str | None = None,
+        ctx_size: int | None = None,
+        n_gpu_layers: int | None = None,
+        memory_margin_mib: int = 1024,
+        manage_service: bool = False,
+    ) -> None
+```
+
+`api_key` is sent as `Authorization: Bearer`. It is a different secret from valet's `api_key`.
+
+### What the router calls mean
+
+| Call | Meaning |
+|------|---------|
+| `GET /health` | Process is up. Public even when an API key is set. Not "a model is loaded" |
+| `GET /props` | Role and `models_autoload`. No `model` query. A proxied props or slots read can autoload a model |
+| `GET /models` | Catalog. `status.value` is `unloaded`, `loading`, `loaded`, `sleeping`, `downloading`, and so on |
+| `POST /models/load` | Body is only `{"model": "<id>"}`. Returns before the child is resident. Valet polls until `loaded` |
+| `POST /models/unload` | Returns before the child exits. Valet polls until nothing is loaded, loading, or sleeping |
+| `POST /models` | Starts a download. Valet polls until the id is not `downloading` (1800s cap) |
+| `DELETE /models?model=` | Removes a cache entry. Sent only when that row has `can_remove: true` |
+
+A server whose role is not `router` reports `server_role: "instance"`, `model_loaded: false`, and every control method returns false. Valet does not stop that process to imitate a pause.
+
+Sleeping means weights are not resident but a request can wake them. Pause unloads sleeping models too. Status does not count sleeping as loaded.
+
+`True` from pause, load, or pull means the polled state matches. An HTTP 200 alone is not enough. Nothing loaded, and an unload error that says "not running", are success. A 401 is failure.
+
+### Names, context, and memory
+
+Catalog ids look like `ggml-org/gemma-3-4b-it-GGUF:Q4_K_M`. The accepted alphabet is `^[A-Za-z0-9_.:/+-]{1,256}$`, and `..`, a leading `/`, and `//` are rejected. Delete those ids with `DELETE /models?model=` on the valet API. The path route cannot carry a slash.
+
+`num_ctx` on `POST /load` cannot be applied. The provider logs a warning and loads anyway. Set `llama_ctx_size`, which becomes `--ctx-size` the next time valet starts the router.
+
+This llama-server build does not report file size. `list_models()` uses `size_mb: 0`. `context_length` on `ModelInfo` is the model's `n_ctx_train`. The active window is `memory.effective.n_ctx`, and only when the router was started with `--models-memory-margin`. Otherwise the memory fields are null. Valet does not invent a size and does not call a child endpoint to measure one.
+
+### Process control
+
+`start()` and `stop()` return false unless `llama_url` is loopback (`localhost`, `127.0.0.1`, or `::1`). A LAN URL is controlled over HTTP only.
+
+The spawn argv is fixed: `llama-server --host <host> --port <port> --no-models-autoload`, plus memory margin, models dir, context, GPU layers, and API key when those settings are set. It never passes `-m`, `--hf`, or a free-form argument string. `shell` is false.
+
+`stop()` unloads first, then signals the process that is listening on the URL port and is named `llama-server` or `llama-server.exe`. The name is checked again immediately before the signal. SIGTERM, then SIGKILL if `/health` stays up. `force_pause()` kills child processes of that router whose name is still `llama-server`, then unloads over HTTP. The router process stays up.
+
+`--no-models-autoload` is required for a pause that survives the next request. If the running router has autoload enabled, pause still unloads and the WebUI shows a warning. There is no API to turn autoload off.
+
+Resume loads one model: the configured name, otherwise the last model this process unloaded or loaded, otherwise the only catalog id. It does not reload every model that was previously loaded.
 
 ---
 
@@ -522,9 +615,21 @@ Returns `(safe_to_resume, reason)`. All metrics must be below their resume thres
 
 ---
 
+## `svcmgr/`
+
+`ServiceController` is what a provider holds. A profile (`svcmgr/profiles/`) names the product: which unit, which argv, and what `stop()` should return when no unit is managed. A backend (`macos.py`, `linux.py`, `windows.py`) runs one OS mechanism and contains no product name.
+
+`start()` calls `prepare_start()`, then starts the unit when it exists, otherwise spawns. It does not spawn beside a unit, so a KeepAlive job and a raw process cannot both run. `stop()` stops the unit when it exists. A false return means the provider may signal. The controller itself does not signal.
+
+`start_service()`, `stop_service()`, `restart_service()`, and `is_installed()` remain on each platform module and delegate to the Ollama profile. Ollama behavior is unchanged: the app bundle wins over a Homebrew plist; `homebrew.mxcl.ollama.plist` wins over `com.ollama.ollama.plist`; macOS stop returns true when nothing is installed; Linux and Windows stop return false when there is no user unit.
+
+A new provider adds a profile and returns an existing unit type plus a `SpawnRequest` built from validated settings. Edit a backend only when the operating system mechanism does not exist yet. `shell=False`. No secret in argv or logs. No root.
+
+The llama.cpp profile's argv always includes `--no-models-autoload` and never includes `-m`, `--hf`, `--model`, or `--api-key`. The key is `LLAMA_API_KEY`. `llama_manage_service: true` writes `~/Library/LaunchAgents/com.legionforge.llm-valet.llama-server.plist` (`KeepAlive`, mode `0600`) or `~/.config/systemd/user/llm-valet-llama-server.service`. Turning the flag off does not delete that file. Start and stop keep using it and do not rewrite it. Windows cannot create a user service here.
+
 ## `svcmgr/macos.py`
 
-Manages the Ollama service on macOS. Handles two install variants. Detection checks filesystem paths at call time — no caching.
+macOS backend. Ollama detection lives in `profiles/ollama.py` and is checked at call time.
 
 | Variant | Detection condition | Start mechanism | Stop mechanism |
 |---------|---------------------|-----------------|----------------|

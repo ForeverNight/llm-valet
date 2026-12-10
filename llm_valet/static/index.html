@@ -733,6 +733,7 @@
   </div>
   <div class="layer-ratio" id="layer-ratio"></div>
   <div class="overcommit-warn" id="overcommit-warn" role="alert" aria-live="polite"></div>
+  <div class="overcommit-warn" id="provider-warn" role="alert" aria-live="polite"></div>
   <div class="model-select-row">
     <select id="model-select"
             title="Choose a model to load into memory. Only models already downloaded to this machine are listed. Use Model Management below to pull new ones."
@@ -1254,18 +1255,29 @@ function renderProvider(p) {
   const epEl   = document.getElementById("pv-endpoint");
   const dotEl  = document.getElementById("pv-status-dot");
   const txtEl  = document.getElementById("pv-status-text");
+  const providerName = (p && p.name) || "ollama";
+  const llamaCpp = providerName === "llamacpp";
+  const providerLabel = llamaCpp ? "llama-server" : "Ollama";
+  const endpointKey = llamaCpp ? "llama_url" : "ollama_url";
   if (p.endpoint) {
     epEl.textContent = p.endpoint;
-    epEl.title = "The URL llm-valet uses to communicate with Ollama. Configured via ollama_url in config.yaml.";
+    epEl.title = "The URL llm-valet uses to communicate with " + providerLabel + ". Configured via " + endpointKey + " in config.yaml.";
   }
   const up = p.running;
   dotEl.className = "pv-status-dot " + (up ? "up" : "down");
-  dotEl.title = up ? "Ollama is reachable and responding at this endpoint." : "Ollama is not responding at this endpoint. The service may be stopped or starting up.";
+  dotEl.title = up
+    ? providerLabel + " is reachable and responding at this endpoint."
+    : providerLabel + " is not responding at this endpoint. The service may be stopped or starting up.";
   txtEl.textContent = up ? "Listening" : "Offline";
   txtEl.className   = up ? "up" : "down";
 
   const providerBadge = document.getElementById("provider-badge");
-  if (providerBadge) providerBadge.title = "Active LLM provider. Currently Ollama. Additional providers (LM Studio, vLLM) are planned for future releases.";
+  if (providerBadge) {
+    providerBadge.textContent = llamaCpp ? "LLAMA.CPP" : "OLLAMA";
+    providerBadge.title = llamaCpp
+      ? "Active LLM provider. llama.cpp via a llama-server router."
+      : "Active LLM provider. Currently Ollama. Additional providers (LM Studio, vLLM) are planned for future releases.";
+  }
 
   modelEl.textContent = p.model_loaded ? (p.model_name || "unknown") : "none";
   memEl.textContent   = p.memory_used_mb ? p.memory_used_mb + " MB" : "—";
@@ -1302,6 +1314,24 @@ function renderProvider(p) {
       ocEl.style.display = "block";
     } else {
       ocEl.style.display = "none";
+    }
+  }
+
+  const providerWarn = document.getElementById("provider-warn");
+  if (providerWarn) {
+    const notes = [];
+    if (p.models_autoload === true) {
+      notes.push("llama-server models_autoload is enabled — pause will not stick until the router is started with --no-models-autoload.");
+    }
+    if (p.server_role === "instance") {
+      notes.push("llama-server is not in router mode — pause and resume are unavailable until it is started without a model.");
+    }
+    if (notes.length) {
+      providerWarn.textContent = notes.join(" ");
+      providerWarn.style.display = "block";
+    } else {
+      providerWarn.textContent = "";
+      providerWarn.style.display = "none";
     }
   }
 
@@ -1385,6 +1415,17 @@ function onModelSelectChange() {
 
   // Rebuild ctx options
   while (ctxSel.options.length > 1) ctxSel.remove(1);
+
+  // POST /models/load accepts only {"model"}. Context is a llama-server startup flag.
+  if (_lastProvider && _lastProvider.name === "llamacpp") {
+    ctxSel.value = "";
+    ctxSel.disabled = true;
+    ctxSel.title = "Context is llama_ctx_size (--ctx-size) at llama-server start. Load cannot change it.";
+    ctxRow.style.display = "flex";
+    updateLoadButton();
+    return;
+  }
+  ctxSel.disabled = false;
 
   if (maxCtx) {
     for (const size of _CTX_OPTIONS) {
@@ -1538,7 +1579,8 @@ function renderMgmtList(models) {
 async function deleteModel(name) {
   if (!confirm("Delete model " + name + " from local storage? This cannot be undone.")) return;
   try {
-    const r = await apiFetch("/models/" + encodeURIComponent(name), { method: "DELETE" });
+    const params = new URLSearchParams({ model: name });
+    const r = await apiFetch("/models?" + params.toString(), { method: "DELETE" });
     const data = await r.json();
     if (data.ok) {
       await loadModels();

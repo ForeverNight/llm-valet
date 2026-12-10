@@ -29,7 +29,7 @@ A thorough search of existing tools (April 2026) confirmed this fills a real gap
 - Automatic pause/resume based on real-time resource pressure thresholds
 - Gaming activity detection (Steam native process watching)
 - Cross-platform REST API + web dashboard with manual override
-- Provider abstraction (Ollama for v1.0; LM Studio, vLLM, MLX post-v1.0)
+- Provider abstraction (Ollama is the v1.0 default; llama.cpp router mode is implemented in this tree; LM Studio, vLLM, and MLX remain post-v1.0)
 
 | Nearest neighbor | Why it doesn't overlap |
 |---|---|
@@ -55,7 +55,8 @@ The GitHub issue [ollama/ollama#11085](https://github.com/ollama/ollama/issues/1
 
 | Provider | Status |
 |---|---|
-| Ollama | ✅ Implemented |
+| Ollama | ✅ Implemented. This is the default |
+| llama.cpp | Implemented in this tree (`provider: llamacpp`). Not part of the v1.0.0 release. Talks to a llama-server router. Valet does not install the binary. `llama_manage_service: true` registers a user-level unit on macOS and Linux |
 | LM Studio | post-v1.0 |
 | vLLM | post-v1.0 |
 | MLX (Apple Silicon) | post-v1.0 |
@@ -71,7 +72,8 @@ llm_valet/
 ├── config.py           # Settings loader (config.yaml or env vars)
 ├── providers/          # LLM provider abstraction
 │   ├── base.py         #   LLMProvider ABC + ProviderStatus
-│   └── ollama.py       #   Ollama implementation
+│   ├── ollama.py       #   Ollama implementation
+│   └── llamacpp.py     #   llama-server router (HTTP only)
 └── resources/          # Machine resource monitoring abstraction
     ├── base.py         #   ResourceCollector ABC + ThresholdEngine (pure logic)
     ├── macos.py        #   Apple Silicon: unified memory pressure + Metal GPU
@@ -93,9 +95,10 @@ llm_valet/
 | POST | `/pause` | Manual pause — graceful model eviction via keep_alive=0 |
 | POST | `/pause/force` | Force pause — kills inference runner directly; use when `/pause` is blocked by active inference |
 | POST | `/resume` | Manual resume |
-| POST | `/load` | Load a specific model (unloads current first) |
+| POST | `/load` | Load a specific model (unloads current first). `num_ctx` is ignored for llama.cpp |
 | GET | `/models` | List all locally available models |
-| DELETE | `/models/{name}` | Delete a model from local storage |
+| DELETE | `/models?model=` | Delete a model. Required when the name contains `/` |
+| DELETE | `/models/{name}` | Delete a slash-free model name |
 | POST | `/models/pull` | Pull (download) a model — blocks until complete |
 | POST | `/start` | Full service start |
 | POST | `/stop` | Graceful service shutdown |
@@ -331,8 +334,16 @@ host: 127.0.0.1                       # Bind address. 127.0.0.1 = localhost only
 port: 8765                             # Listen port (1024–65535)
 
 # Provider
-provider: ollama                       # LLM provider. Only "ollama" in v1.0.
+provider: ollama                       # "ollama" (default) or "llamacpp"
 ollama_url: http://127.0.0.1:11434     # Ollama API base URL (must be localhost or RFC1918)
+llama_url: http://127.0.0.1:9931       # llama-server router URL. Same host rules as ollama_url
+llama_server_bin: null                 # Existing llama-server file, or null to use PATH
+llama_models_dir: null                 # Existing directory for --models-dir, or null
+llama_api_key: ""                      # Bearer token for llama-server. Not valet's api_key
+llama_ctx_size: null                   # --ctx-size at router start. null omits the flag. Load cannot change it
+llama_n_gpu_layers: null               # --n-gpu-layers at router start. null omits the flag
+llama_memory_margin_mib: 1024          # --models-memory-margin. 0 omits it, and memory stays unknown
+llama_manage_service: false            # true writes a user unit on macOS and Linux and stops it via launchd or systemd. Windows still spawns
 model_name: null                       # Preferred model. null = act on whatever is loaded
 
 # Auth
@@ -371,7 +382,7 @@ Four settings can be overridden at launch via environment variables. Env vars ta
 | `LLM_VALET_HOST` | `host` | `LLM_VALET_HOST=0.0.0.0` |
 | `LLM_VALET_PORT` | `port` | `LLM_VALET_PORT=9000` |
 | `LLM_VALET_API_KEY` | `api_key` | `LLM_VALET_API_KEY=mysecret` |
-| `LLM_VALET_PROVIDER` | `provider` | `LLM_VALET_PROVIDER=ollama` |
+| `LLM_VALET_PROVIDER` | `provider` | `LLM_VALET_PROVIDER=ollama` or `LLM_VALET_PROVIDER=llamacpp` |
 
 ---
 

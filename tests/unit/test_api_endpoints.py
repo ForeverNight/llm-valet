@@ -17,7 +17,7 @@ from starlette.testclient import TestClient
 
 from llm_valet.api import _VERSION, create_app
 from llm_valet.config import Settings
-from llm_valet.providers.base import ModelInfo, ProviderStatus
+from llm_valet.providers.base import ModelInfo, ProviderStatus, default_model_name_ok
 from llm_valet.resources.base import (
     CPUMetrics,
     DiskMetrics,
@@ -85,6 +85,9 @@ def _make_mock_provider(status: ProviderStatus | None = None) -> MagicMock:
     p.delete_model = AsyncMock(return_value=True)
     p.pull_model = AsyncMock(return_value=True)
     p.force_pause = AsyncMock(return_value=True)
+    # Real Ollama alphabet so /load and /pull still 422 on injection names.
+    # A MagicMock method is truthy and would accept every name.
+    p.validate_model_name = default_model_name_ok
     return p
 
 
@@ -821,3 +824,85 @@ class TestStateSequencesE9:
         data = client.get("/watchdog").json()
         # Default state at startup is 'running'
         assert data["state"] == "running"
+
+
+# ── llama.cpp provider wiring ─────────────────────────────────────────────────
+
+
+class TestLlamaCppApi:
+    def test_status_names_ollama_endpoint_by_default(self, api: tuple) -> None:
+        client, _, _ = api
+        data = client.get("/status").json()
+        assert data["provider"]["name"] == "ollama"
+        assert data["provider"]["endpoint"] == "http://127.0.0.1:11434"
+        assert data["provider"]["server_role"] is None
+
+    def test_slash_catalog_id_is_rejected_for_ollama(self, api: tuple) -> None:
+        client, mock_provider, _ = api
+        name = "ggml-org/demo:Q4_K_M"
+        assert client.post("/load", json={"model": name}).status_code == 422
+        assert client.delete("/models", params={"model": name}).status_code == 422
+        mock_provider.load_model.assert_not_called()
+        mock_provider.delete_model.assert_not_called()
+
+    def test_query_delete_reaches_llamacpp_provider(self) -> None:
+        from llm_valet.providers.llamacpp import LlamaCppProvider
+
+        mock_provider = _make_mock_provider()
+        mock_provider.validate_model_name = LlamaCppProvider().validate_model_name
+        mock_collector = _make_mock_collector()
+        settings = _make_test_settings(provider="llamacpp", llama_url="http://127.0.0.1:9931")
+        name = "ggml-org/demo:Q4_K_M"
+        with (
+            patch("llm_valet.api._build_provider", return_value=mock_provider),
+            patch("llm_valet.api._build_collector", return_value=mock_collector),
+            patch("llm_valet.api._check_not_root"),
+            patch("llm_valet.api._configure_logging"),
+            patch("llm_valet.watchdog.psutil.process_iter", return_value=[]),
+        ):
+            app = create_app(settings)
+            with TestClient(app, raise_server_exceptions=True) as tc:
+                client = _AuthClient(tc)
+                deleted = client.delete("/models", params={"model": name})
+                status = client.get("/status").json()
+        assert deleted.status_code == 200
+        assert deleted.json()["model"] == name
+        mock_provider.delete_model.assert_called_once_with(name)
+        assert status["provider"]["name"] == "llamacpp"
+        assert status["provider"]["endpoint"] == "http://127.0.0.1:9931"
+
+    def test_path_delete_still_works_for_slash_free_names(self, api: tuple) -> None:
+        client, mock_provider, _ = api
+        response = client.delete("/models/test:model")
+        assert response.status_code == 200
+        mock_provider.delete_model.assert_called_once_with("test:model")
+
+    def test_build_provider_passes_llama_settings(self) -> None:
+        from llm_valet.api import _build_provider
+        from llm_valet.providers.llamacpp import LlamaCppProvider
+
+        settings = Settings(
+            provider="llamacpp",
+            llama_url="http://10.1.2.3:9931",
+            model_name="ggml-org/demo:Q4_K_M",
+            llama_api_key="router-key",
+            llama_ctx_size=2048,
+            llama_n_gpu_layers=0,
+            llama_memory_margin_mib=0,
+            llama_manage_service=True,
+        )
+        provider = _build_provider(settings)
+        assert isinstance(provider, LlamaCppProvider)
+        assert provider._base_url == "http://10.1.2.3:9931"
+        assert provider._model_name == "ggml-org/demo:Q4_K_M"
+        assert provider._api_key == "router-key"
+        assert provider._ctx_size == 2048
+        assert provider._n_gpu_layers == 0
+        assert provider._memory_margin == 0
+        assert provider._profile._manage is True
+
+    def test_unknown_provider_is_rejected(self) -> None:
+        from llm_valet.api import _build_provider
+
+        with pytest.raises(ValueError, match="Unknown provider"):
+            _build_provider(Settings(provider="nope"))

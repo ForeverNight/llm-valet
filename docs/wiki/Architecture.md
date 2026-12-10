@@ -1,6 +1,6 @@
 # Architecture
 
-> **Applies to `v1.0.0`** — updated 2026-05-02
+> **Applies to `v1.0.0`** — updated 2026-11-18. llama.cpp router support and the provider-neutral service manager are in tree and are not a new release.
 
 llm-valet is a cross-platform LLM lifecycle manager. It monitors machine resource pressure and gaming activity, then automatically pauses or resumes the LLM provider to free memory when the machine needs it and restore service when it does not.
 
@@ -22,6 +22,7 @@ llm-valet is a cross-platform LLM lifecycle manager. It monitors machine resourc
 │  │              providers/                                  │  │
 │  │  base.py — LLMProvider ABC + ProviderStatus              │  │
 │  │  ollama.py — Ollama implementation (keep_alive API)      │  │
+│  │  llamacpp.py — llama-server router (HTTP only)           │  │
 │  └──────────────────────────────────────────────────────────┘  │
 │                                                                 │
 │  ┌──────────────────────────────────────────────────────────┐  │
@@ -34,9 +35,8 @@ llm-valet is a cross-platform LLM lifecycle manager. It monitors machine resourc
 │                                                                 │
 │  ┌──────────────────────────────────────────────────────────┐  │
 │  │              svcmgr/                                     │  │
-│  │  macos.py — launchctl + osascript (Brew + App variants)  │  │
-│  │  linux.py — systemd --user + direct spawn fallback       │  │
-│  │  windows.py — sc.exe + direct launch fallback            │  │
+│  │  backends: launchctl, systemd --user, sc.exe             │  │
+│  │  profiles: ollama, llamacpp                              │  │
 │  └──────────────────────────────────────────────────────────┘  │
 │                                                                 │
 │  static/index.html — single-file WebUI                         │
@@ -50,13 +50,16 @@ llm-valet is a cross-platform LLM lifecycle manager. It monitors machine resourc
 | `llm_valet/config.py` | Settings loader — reads `~/.llm-valet/config.yaml`, applies env var overrides |
 | `llm_valet/providers/base.py` | `LLMProvider` ABC — defines the interface all provider implementations satisfy |
 | `llm_valet/providers/ollama.py` | Ollama-specific implementation — model eviction via `keep_alive` API |
+| `llm_valet/providers/llamacpp.py` | llama-server router. HTTP unload/load. Start/stop through its svcmgr profile |
 | `llm_valet/resources/base.py` | `ResourceCollector` ABC and `ThresholdEngine` — pure metric types and threshold logic |
 | `llm_valet/resources/macos.py` | macOS collector — Apple Silicon unified memory pressure + Metal GPU |
 | `llm_valet/resources/linux.py` | Linux collector — psutil + pynvml / ROCm |
 | `llm_valet/resources/windows.py` | Windows collector — psutil + WMI + pynvml |
-| `svcmgr/macos.py` | macOS service manager — handles both Ollama.app and Homebrew CLI installs |
-| `svcmgr/linux.py` | Linux service manager — systemd user unit with direct-spawn fallback |
-| `svcmgr/windows.py` | Windows service manager — sc.exe with direct-launch fallback |
+| `svcmgr/macos.py` | macOS backend — `launchctl` in `gui/<uid>`, `open -a`, osascript |
+| `svcmgr/linux.py` | Linux backend — `systemctl --user` and detached spawn |
+| `svcmgr/windows.py` | Windows backend — `sc` query/start/stop of an existing service, or detached spawn |
+| `svcmgr/profiles/ollama.py` | Ollama install detection: app, Homebrew plist, user unit, or direct spawn |
+| `svcmgr/profiles/llamacpp.py` | llama-server argv and the optional valet-owned user unit |
 | `static/index.html` | Single-file WebUI — no framework, no build step |
 
 ---
@@ -69,22 +72,23 @@ The architecture has two symmetric abstraction hierarchies, one for each concern
 providers/              resources/
   base.py (ABC)           base.py (ABC)
   ollama.py               macos.py
-  # post-v1.0:            linux.py
-  # lmstudio.py           windows.py
+  llamacpp.py             linux.py
+  # post-v1.0:            windows.py
+  # lmstudio.py
   # vllm.py
   # mlx.py
 ```
 
 **Why symmetric?** `api.py` and `watchdog.py` both need both halves. By making each half an abstract interface, the concrete implementations can be swapped independently — a new provider (LM Studio, vLLM) or a new platform (Linux, Windows) can be added without touching the other hierarchy or the application logic.
 
-**Dependency injection, not imports.** `api.py` never imports a concrete provider or collector directly. Both are constructed in `_build_provider()` and `_build_collector()` based on `settings.provider` and `sys.platform`, then injected as FastAPI dependencies. This keeps the application layer platform-neutral.
+**Dependency injection.** Route handlers depend on `LLMProvider` and `ResourceCollector`. `_build_provider()` and `_build_collector()` construct the concrete objects from `settings.provider` and `sys.platform`, then FastAPI injects them. `watchdog.py` is unchanged by which provider is active.
 
 **Pause vs. stop is a first-class distinction** — not an implementation detail. Two levels of unloading exist and must never be conflated:
 
 | Action | Effect | Speed | When used |
 |--------|--------|-------|-----------|
 | **Pause / Resume** | Unloads model from memory; provider service stays running | Fast (seconds) | Default: resource pressure, gaming detected |
-| **Stop / Start** | Full service shutdown via platform service manager | Slow (30–90s) | Manual maintenance or zero-memory-footprint requirement |
+| **Stop / Start** | Full service shutdown through `ServiceController`. A managed user unit is stopped by the OS. Otherwise the provider signals its own process | Slow (30–90s) | Manual maintenance or zero-memory-footprint requirement |
 
 The `LLMProvider` ABC exposes both pairs separately (`pause`/`resume` and `stop`/`start`) so callers cannot accidentally conflate them.
 
@@ -196,10 +200,10 @@ The security model is documented in full in `SECURITY.md`. The threats relevant 
 | T1 | Unauthenticated service control | `127.0.0.1` bind by default; `X-API-Key` required for LAN access |
 | T2 | DNS rebinding | `TrustedHostMiddleware` — allowlist `localhost`, `127.0.0.1`, `*.local` |
 | T3 | CORS wildcard | `allow_origins` is config-only and empty by default; never `"*"` |
-| T4 | Command injection | `subprocess.run(list, shell=False)` always; model names validated against `^[a-zA-Z0-9:._-]{1,200}$` |
+| T4 | Command injection | `subprocess` argv with `shell=False`. Ollama names match `^[a-zA-Z0-9:._-]{1,200}$`. llama.cpp catalog ids match `^[A-Za-z0-9_.:/+-]{1,256}$` and still reject `..`, a leading `/`, and `//` |
 | T5 | WebUI XSS | `element.textContent` everywhere for dynamic data; never `innerHTML` |
-| T6 | SSRF via provider URL | `ollama_url` validated — scheme must be `http`/`https`, host must be localhost or RFC1918 |
-| T7 | Privilege escalation | User-level services only; `api.py` exits immediately if `os.getuid() == 0` |
+| T6 | SSRF via provider URL | `ollama_url` and `llama_url` — scheme must be `http`/`https`, host must be localhost, `.local`, or RFC1918 |
+| T7 | Privilege escalation | User-level services only. `api.py` exits if `os.getuid() == 0`. No `sc create`. llama.cpp's optional unit is valet-owned and stores `LLAMA_API_KEY` in the unit environment |
 | T8 | Config file permissions | `config.yaml` written with `chmod 0600`; startup warns if world-readable |
 
 The `require_api_key` dependency in `api.py` uses `hmac.compare_digest` for constant-time comparison. Auth is skipped only when the client address is `127.0.0.1` or `::1`.
@@ -242,7 +246,7 @@ Pause (model eviction via `keep_alive=0`) is the default action for all automati
 
 ### User-level services only
 
-`svcmgr/` manages user-level service agents exclusively — launchd `gui/<uid>` agents on macOS, `systemd --user` on Linux. Root is never required. If only a root-owned system service exists (common on Linux), `stop_service()` returns False and `ollama.py` falls back to psutil SIGTERM.
+`svcmgr/` manages user-level service agents exclusively — launchd `gui/<uid>` agents on macOS, `systemd --user` on Linux. Root is never required. Profiles name the product. Backends run the OS command. A new provider adds a profile. If only a root-owned system service exists (common on Linux), `stop()` returns false and `ollama.py` falls back to psutil. `llama_manage_service` defaults to false. Setting it true writes only `com.legionforge.llm-valet.llama-server` or `llm-valet-llama-server.service`. Windows has no user-service install in this tree, so that flag still spawns a detached process.
 
 ### Default bind: 127.0.0.1
 

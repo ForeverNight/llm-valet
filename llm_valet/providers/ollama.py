@@ -1,20 +1,14 @@
 import asyncio
 import logging
-import re
-import sys
-import types
-from typing import Any, cast
+from typing import Any
 
 import httpx
 import psutil
 
 from llm_valet.providers.base import LLMProvider, ModelInfo, ProviderStatus
+from svcmgr.base import ServiceController
 
 logger = logging.getLogger(__name__)
-
-# Model name validation — must match before any subprocess/API use.
-# Length cap (200) guards against DoS via oversized strings in logs/API calls.
-_MODEL_NAME_RE = re.compile(r"^[a-zA-Z0-9:._-]{1,200}$")
 
 # How long to wait for graceful shutdown before escalating
 _SIGTERM_TIMEOUT_S = 30
@@ -29,7 +23,8 @@ class OllamaProvider(LLMProvider):
       pause  — POST /api/generate {model, keep_alive: 0}  → evicts model from memory
       resume — POST /api/generate {model, keep_alive: -1} → pre-warms model into memory
 
-    Stop/start operate at the process level via psutil (no shell, no subprocess).
+    Stop/start go through the Ollama service profile, then psutil if that did not
+    stop the process.
     """
 
     def __init__(
@@ -293,7 +288,7 @@ class OllamaProvider(LLMProvider):
             return await self._load_model_locked(model_name, num_ctx)
 
     async def _load_model_locked(self, model_name: str, num_ctx: int | None = None) -> bool:
-        if not _MODEL_NAME_RE.match(model_name):
+        if not self.validate_model_name(model_name):
             logger.error("load_model rejected — invalid model name", extra={"model": model_name})
             return False
 
@@ -332,7 +327,7 @@ class OllamaProvider(LLMProvider):
 
     async def delete_model(self, model_name: str) -> bool:
         """Delete a model from local storage via DELETE /api/delete."""
-        if not _MODEL_NAME_RE.match(model_name):
+        if not self.validate_model_name(model_name):
             logger.error("delete_model rejected — invalid model name", extra={"model": model_name})
             return False
         try:
@@ -383,7 +378,7 @@ class OllamaProvider(LLMProvider):
 
     async def pull_model(self, model_name: str) -> bool:
         """Pull (download) a model via POST /api/pull. Blocks until complete."""
-        if not _MODEL_NAME_RE.match(model_name):
+        if not self.validate_model_name(model_name):
             logger.error("pull_model rejected — invalid model name", extra={"model": model_name})
             return False
         try:
@@ -412,7 +407,7 @@ class OllamaProvider(LLMProvider):
         Returns None if no model name can be determined by any method.
         """
         if self._model_name:
-            if not _MODEL_NAME_RE.match(self._model_name):
+            if not self.validate_model_name(self._model_name):
                 logger.error(
                     "configured model name failed validation",
                     extra={"model": self._model_name},
@@ -448,13 +443,17 @@ class OllamaProvider(LLMProvider):
 
 
 def _svcmgr_start() -> bool:
-    """Start Ollama via the platform service manager. Returns True on success."""
-    _mod = _svcmgr_module()
-    if _mod is None:
+    """Start Ollama via the platform service manager. Returns True on success.
+
+    A missing backend or a raised error returns True so the health poll can
+    decide. That is intentional and is not the generic controller contract.
+    """
+    controller = _svcmgr_controller()
+    if controller is None:
         logger.info("no svcmgr available for this platform — assuming Ollama will start externally")
         return True
     try:
-        return cast(bool, _mod.start_service())
+        return controller.start()
     except Exception as exc:
         logger.warning("svcmgr.start_service raised", extra={"error": str(exc)})
         return True  # let health-check loop determine actual state
@@ -462,40 +461,26 @@ def _svcmgr_start() -> bool:
 
 def _svcmgr_stop() -> bool:
     """Stop Ollama via the platform service manager. Returns True on success."""
-    _mod = _svcmgr_module()
-    if _mod is None:
+    controller = _svcmgr_controller()
+    if controller is None:
         logger.info("no svcmgr available for this platform — relying on psutil fallback")
         return False
     try:
-        return cast(bool, _mod.stop_service())
+        return controller.stop()
     except Exception as exc:
         logger.warning("svcmgr.stop_service raised", extra={"error": str(exc)})
         return False  # psutil fallback will take over
 
 
-def _svcmgr_module() -> types.ModuleType | None:
-    """
-    Return the platform-appropriate svcmgr module, or None if unavailable.
-
-    Importing here (not at module top) keeps Linux/Windows imports out of
-    macOS's namespace and vice versa — each module uses platform-only stdlib.
-    """
+def _svcmgr_controller() -> ServiceController | None:
+    """Ollama controller for this machine, or None when no backend exists."""
     try:
-        if sys.platform == "darwin":
-            import svcmgr.macos as _m
+        from svcmgr.profiles.ollama import build_controller
 
-            return _m
-        if sys.platform == "linux":
-            import svcmgr.linux as _m
-
-            return _m
-        if sys.platform == "win32":
-            import svcmgr.windows as _m
-
-            return _m
+        return build_controller()
     except ImportError as exc:
         logger.warning("svcmgr module import failed", extra={"error": str(exc)})
-    return None
+        return None
 
 
 def _find_ollama_process() -> psutil.Process | None:

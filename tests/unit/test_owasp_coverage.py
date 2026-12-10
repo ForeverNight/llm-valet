@@ -36,7 +36,7 @@ from starlette.testclient import TestClient
 
 from llm_valet.api import create_app
 from llm_valet.config import Settings
-from llm_valet.providers.base import ModelInfo, ProviderStatus
+from llm_valet.providers.base import ModelInfo, ProviderStatus, default_model_name_ok
 from llm_valet.resources.base import (
     CPUMetrics,
     DiskMetrics,
@@ -96,6 +96,8 @@ def _provider() -> MagicMock:
     p.delete_model = AsyncMock(return_value=True)
     p.pull_model = AsyncMock(return_value=True)
     p.force_pause = AsyncMock(return_value=True)
+    # A MagicMock method is truthy and would accept every name.
+    p.validate_model_name = default_model_name_ok
     return p
 
 

@@ -1,5 +1,14 @@
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+
+# Ollama model tags. Slash is excluded: llama.cpp catalog ids override this.
+_OLLAMA_MODEL_RE = re.compile(r"^[a-zA-Z0-9:._-]{1,200}$")
+
+
+def default_model_name_ok(name: str) -> bool:
+    """Return True for an Ollama-safe model name."""
+    return isinstance(name, str) and _OLLAMA_MODEL_RE.fullmatch(name) is not None
 
 
 @dataclass
@@ -12,6 +21,12 @@ class ProviderStatus:
     size_vram_mb: int | None = None
     # active context window (Ollama /api/ps context_length)
     loaded_context_length: int | None = None
+    # llama-server: "router" or "instance". None for providers that have no role.
+    server_role: str | None = None
+    # llama-server router models_autoload. None when the server does not report it.
+    models_autoload: bool | None = None
+    # True when the router was started with --models-memory-margin and reports memory.
+    memory_supported: bool | None = None
 
 
 @dataclass
@@ -22,6 +37,10 @@ class ModelInfo:
 
 
 class LLMProvider(ABC):
+    def validate_model_name(self, name: str) -> bool:
+        """Reject names that must not be sent to the provider or put in a URL."""
+        return default_model_name_ok(name)
+
     @abstractmethod
     async def start(self) -> bool: ...
 

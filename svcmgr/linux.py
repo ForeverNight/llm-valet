@@ -1,161 +1,137 @@
+"""Linux service backend: systemd --user and detached spawn.
+
+llm-valet never calls systemctl without --user and never uses sudo. A root-owned
+system unit is invisible here; the profile then falls back to a user process.
 """
-Linux platform service manager for Ollama.
 
-Detection order for stop/start:
-  1. systemd user service (systemctl --user) — no root required
-  2. Spawn / signal directly — system service or bare process
-     stop: returns False so psutil fallback in ollama.py takes over
-     start: spawns `ollama serve` directly
-
-The official Ollama Linux installer creates a *system* service
-(ollama.service run by the ollama OS user), which requires root to
-control.  llm-valet never runs as root, so if only the system service
-exists, stop() returns False and ollama.py's psutil fallback handles
-termination.  start() falls back to spawning `ollama serve` in the
-background under the current user.
-
-All subprocess calls use shell=False.
-"""
+from __future__ import annotations
 
 import logging
-import os
-import shutil
+import re
 import subprocess
-from pathlib import Path
+
+from svcmgr.base import SpawnRequest, SystemdUserUnit, Unit
 
 logger = logging.getLogger(__name__)
 
-_OLLAMA_BINARY = "ollama"
-_USER_UNIT = "ollama.service"
-# Common install locations beyond PATH
-_KNOWN_PATHS = [
-    Path("/usr/local/bin/ollama"),
-    Path("/usr/bin/ollama"),
-    Path(os.path.expanduser("~/.local/bin/ollama")),
-]
+_UNIT_RE = re.compile(r"^[a-zA-Z0-9:._@-]+$")
 
 
-# ── Public interface ──────────────────────────────────────────────────────────
+class Backend:
+    def unit_exists(self, unit: Unit) -> bool:
+        return unit_exists(unit)
+
+    def start_unit(self, unit: Unit) -> bool:
+        return start_unit(unit)
+
+    def stop_unit(self, unit: Unit) -> bool:
+        return stop_unit(unit)
+
+    def spawn(self, request: SpawnRequest) -> int | None:
+        return spawn(request)
 
 
-def start_service() -> bool:
-    """Start Ollama via systemd user service or direct spawn."""
-    if _has_user_unit():
-        return _systemctl_user("start")
-    return _spawn_serve()
+def unit_exists(unit: Unit) -> bool:
+    if not isinstance(unit, SystemdUserUnit) or _UNIT_RE.fullmatch(unit.name) is None:
+        return False
+    return _systemctl(unit.name, "cat")
 
 
-def stop_service() -> bool:
-    """
-    Stop Ollama.
+def start_unit(unit: Unit) -> bool:
+    if not isinstance(unit, SystemdUserUnit):
+        logger.error("unsupported unit for linux")
+        return False
+    return _systemctl(unit.name, "start")
 
-    Returns True only when we successfully stopped it via systemd --user.
-    Returns False when the system service is in play (no root) or when
-    ollama is running as a bare process — ollama.py's psutil fallback
-    sends SIGTERM in that case.
-    """
-    if _has_user_unit():
-        return _systemctl_user("stop")
-    logger.info(
-        "linux svcmgr: no user-level systemd unit found — " "psutil fallback will handle stop"
+
+def stop_unit(unit: Unit) -> bool:
+    if not isinstance(unit, SystemdUserUnit):
+        logger.error("unsupported unit for linux")
+        return False
+    return _systemctl(unit.name, "stop")
+
+
+def daemon_reload() -> bool:
+    """Reload user units after a profile writes one. Never a system reload."""
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", "daemon-reload"],
+            capture_output=True,
+            text=True,
+            timeout=30,
+            shell=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        logger.error(
+            "systemctl error",
+            extra={"action": "daemon-reload", "error": type(exc).__name__},
+        )
+        return False
+    if result.returncode == 0:
+        logger.info("systemctl --user succeeded", extra={"action": "daemon-reload"})
+        return True
+    logger.error(
+        "systemctl --user failed",
+        extra={"action": "daemon-reload", "stderr": result.stderr.strip()},
     )
     return False
 
 
+def spawn(request: SpawnRequest) -> int | None:
+    from svcmgr.proc import spawn_detached
+
+    return spawn_detached(request, detach="posix")
+
+
+def _systemctl(name: str, action: str) -> bool:
+    if _UNIT_RE.fullmatch(name) is None or action not in {"cat", "start", "stop"}:
+        logger.error("systemctl arguments rejected", extra={"action": action})
+        return False
+    try:
+        result = subprocess.run(
+            ["systemctl", "--user", action, name],
+            capture_output=True,
+            text=True,
+            timeout=5 if action == "cat" else 30,
+            shell=False,
+        )
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
+        logger.error("systemctl error", extra={"action": action, "error": type(exc).__name__})
+        return False
+    if action == "cat":
+        return result.returncode == 0
+    if result.returncode == 0:
+        logger.info("systemctl --user succeeded", extra={"action": action})
+        return True
+    if action == "stop" and "not loaded" in result.stderr:
+        logger.info("systemctl --user stop — unit was not running")
+        return True
+    logger.error(
+        "systemctl --user failed",
+        extra={"action": action, "stderr": result.stderr.strip()},
+    )
+    return False
+
+
+def start_service() -> bool:
+    from svcmgr.profiles import legacy_controller
+
+    return legacy_controller("linux").start()
+
+
+def stop_service() -> bool:
+    from svcmgr.profiles import legacy_controller
+
+    return legacy_controller("linux").stop()
+
+
 def restart_service() -> bool:
-    ok = stop_service()
-    if not ok:
-        logger.warning("stop_service returned False during restart — attempting start anyway")
-    return start_service()
+    from svcmgr.profiles import legacy_controller
+
+    return legacy_controller("linux").restart()
 
 
 def is_installed() -> bool:
-    return _find_binary() is not None
+    from svcmgr.profiles import legacy_controller
 
-
-# ── Systemd user unit ─────────────────────────────────────────────────────────
-
-
-def _has_user_unit() -> bool:
-    """Return True if a user-level systemd ollama unit is enabled or exists."""
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", "cat", _USER_UNIT],
-            capture_output=True,
-            text=True,
-            timeout=5,
-        )
-        return result.returncode == 0
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
-        return False
-
-
-def _systemctl_user(action: str) -> bool:
-    """Run `systemctl --user <action> ollama.service`."""
-    try:
-        result = subprocess.run(
-            ["systemctl", "--user", action, _USER_UNIT],
-            capture_output=True,
-            text=True,
-            timeout=30,
-        )
-        if result.returncode == 0:
-            logger.info("systemctl --user succeeded", extra={"action": action})
-            return True
-
-        # stop returns non-zero if the unit isn't running — treat as success
-        if action == "stop" and "not loaded" in result.stderr:
-            logger.info("systemctl --user stop — unit was not running")
-            return True
-
-        logger.error(
-            "systemctl --user failed",
-            extra={"action": action, "stderr": result.stderr.strip()},
-        )
-        return False
-    except (FileNotFoundError, subprocess.TimeoutExpired, OSError) as exc:
-        logger.error("systemctl error", extra={"action": action, "error": str(exc)})
-        return False
-
-
-# ── Direct spawn fallback ─────────────────────────────────────────────────────
-
-
-def _spawn_serve() -> bool:
-    """
-    Launch `ollama serve` as a detached background process.
-
-    Used when there is no systemd user unit to manage.  The process is
-    detached from our session (start_new_session=True) so it survives
-    if llm-valet is restarted.
-    """
-    binary = _find_binary()
-    if not binary:
-        logger.error("ollama binary not found in PATH or known locations — cannot start")
-        return False
-    try:
-        subprocess.Popen(
-            [str(binary), "serve"],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            start_new_session=True,
-        )
-        logger.info("ollama serve spawned directly", extra={"binary": str(binary)})
-        return True
-    except (FileNotFoundError, PermissionError, OSError) as exc:
-        logger.error("failed to spawn ollama serve", extra={"error": str(exc)})
-        return False
-
-
-# ── Helpers ───────────────────────────────────────────────────────────────────
-
-
-def _find_binary() -> Path | None:
-    """Return path to the ollama binary, or None if not found."""
-    in_path = shutil.which(_OLLAMA_BINARY)
-    if in_path:
-        return Path(in_path)
-    for p in _KNOWN_PATHS:
-        if p.is_file():
-            return p
-    return None
+    return legacy_controller("linux").installed()

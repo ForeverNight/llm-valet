@@ -1,5 +1,6 @@
 """Tests for config loading, env overrides, and settings validation."""
 
+from pathlib import Path
 from unittest.mock import patch
 
 import pytest
@@ -342,6 +343,148 @@ class TestApplyYamlOllamaUrl:
         default = s.ollama_url
         _apply_yaml(s, {"ollama_url": "http://8.8.8.8:11434"})
         assert s.ollama_url == default
+
+
+# ── llama.cpp settings ────────────────────────────────────────────────────────
+
+
+class TestLlamaSettings:
+    def test_defaults(self) -> None:
+        s = Settings()
+        assert s.provider == "ollama"
+        assert s.llama_url == "http://127.0.0.1:9931"
+        assert s.llama_server_bin is None
+        assert s.llama_models_dir is None
+        assert s.llama_api_key == ""
+        assert s.llama_ctx_size is None
+        assert s.llama_n_gpu_layers is None
+        assert s.llama_memory_margin_mib == 1024
+        assert s.llama_manage_service is False
+
+    def test_llama_url_localhost_and_rfc1918_accepted(self) -> None:
+        s = Settings()
+        _apply_yaml(s, {"llama_url": "http://localhost:9931"})
+        assert s.llama_url == "http://localhost:9931"
+        _apply_yaml(s, {"llama_url": "http://192.168.1.20:9931"})
+        assert s.llama_url == "http://192.168.1.20:9931"
+
+    def test_llama_url_metadata_and_public_host_keep_default(self) -> None:
+        s = Settings()
+        _apply_yaml(s, {"llama_url": "http://169.254.169.254"})
+        assert s.llama_url == "http://127.0.0.1:9931"
+        _apply_yaml(s, {"llama_url": "http://evil.com"})
+        assert s.llama_url == "http://127.0.0.1:9931"
+
+    def test_llama_server_bin_must_be_an_existing_file(self, tmp_path: Path) -> None:
+        binary = tmp_path / "llama-server.exe"
+        binary.write_bytes(b"")
+        s = Settings()
+        _apply_yaml(s, {"llama_server_bin": str(binary)})
+        assert s.llama_server_bin == str(binary)
+
+    def test_missing_llama_server_bin_keeps_default_and_hides_path(
+        self, tmp_path: Path, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        missing = tmp_path / "missing-llama-server.exe"
+        s = Settings()
+        with caplog.at_level("WARNING"):
+            _apply_yaml(s, {"llama_server_bin": str(missing)})
+        assert s.llama_server_bin is None
+        assert str(missing) not in caplog.text
+
+    def test_llama_models_dir_stores_resolved_directory(self, tmp_path: Path) -> None:
+        models = tmp_path / "models"
+        models.mkdir()
+        s = Settings()
+        _apply_yaml(s, {"llama_models_dir": str(models)})
+        assert s.llama_models_dir == str(models.resolve())
+
+    def test_llama_models_dir_rejects_parent_segments(self, tmp_path: Path) -> None:
+        outside = tmp_path / "outside"
+        outside.mkdir()
+        nested = tmp_path / "nested"
+        nested.mkdir()
+        s = Settings()
+        _apply_yaml(s, {"llama_models_dir": str(nested / ".." / "outside")})
+        assert s.llama_models_dir is None
+
+    def test_missing_llama_models_dir_keeps_default(self, tmp_path: Path) -> None:
+        s = Settings()
+        _apply_yaml(s, {"llama_models_dir": str(tmp_path / "no-such-dir")})
+        assert s.llama_models_dir is None
+
+    def test_optional_ints_and_margin_reject_invalid_values(self) -> None:
+        s = Settings()
+        _apply_yaml(
+            s,
+            {
+                "llama_ctx_size": True,
+                "llama_n_gpu_layers": -1,
+                "llama_memory_margin_mib": True,
+            },
+        )
+        assert s.llama_ctx_size is None
+        assert s.llama_n_gpu_layers is None
+        assert s.llama_memory_margin_mib == 1024
+
+        _apply_yaml(s, {"llama_ctx_size": 511, "llama_memory_margin_mib": -1})
+        assert s.llama_ctx_size is None
+        assert s.llama_memory_margin_mib == 1024
+
+    def test_optional_ints_apply_valid_values_and_null_clears(self) -> None:
+        s = Settings()
+        _apply_yaml(
+            s,
+            {
+                "llama_ctx_size": 2048,
+                "llama_n_gpu_layers": 0,
+                "llama_memory_margin_mib": 0,
+                "llama_api_key": "router-key",
+            },
+        )
+        assert s.llama_ctx_size == 2048
+        assert s.llama_n_gpu_layers == 0
+        assert s.llama_memory_margin_mib == 0
+        assert s.llama_api_key == "router-key"
+
+        _apply_yaml(s, {"llama_ctx_size": None, "llama_n_gpu_layers": None})
+        assert s.llama_ctx_size is None
+        assert s.llama_n_gpu_layers is None
+
+    def test_save_round_trip_keeps_llama_keys(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        path = tmp_path / "config.yaml"
+        monkeypatch.setattr(config_module, "_CONFIG_PATH", path)
+        settings = Settings(
+            provider="llamacpp",
+            llama_url="http://127.0.0.1:9931",
+            llama_api_key="",
+            llama_ctx_size=2048,
+            llama_n_gpu_layers=0,
+            llama_memory_margin_mib=0,
+            llama_manage_service=True,
+        )
+        config_module._save_settings(settings)
+        text = path.read_text(encoding="utf-8")
+        assert "llama_api_key" in text
+        loaded = load_settings()
+        assert loaded.provider == "llamacpp"
+        assert loaded.llama_url == "http://127.0.0.1:9931"
+        assert loaded.llama_api_key == ""
+        assert loaded.llama_ctx_size == 2048
+        assert loaded.llama_n_gpu_layers == 0
+        assert loaded.llama_memory_margin_mib == 0
+        assert loaded.llama_manage_service is True
+
+    def test_manage_service_accepts_only_a_bool(self, caplog: pytest.LogCaptureFixture) -> None:
+        s = Settings()
+        with caplog.at_level("WARNING"):
+            _apply_yaml(s, {"llama_manage_service": "yes"})
+        assert s.llama_manage_service is False
+        assert "llama_manage_service rejected" in caplog.text
+        _apply_yaml(s, {"llama_manage_service": True})
+        assert s.llama_manage_service is True
 
 
 # ── load_settings — error handling ────────────────────────────────────────────
