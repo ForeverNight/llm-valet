@@ -167,7 +167,8 @@ The architecture has two symmetric abstraction hierarchies:
 ```
 providers/          ← what serves the LLM
   base.py           LLMProvider ABC
-  ollama.py         Ollama (v1.0)
+  ollama.py         Ollama (default; v1.0)
+  llamacpp.py       llama-server router (in tree; config value "llamacpp")
                     # post-v1.0: LM Studio, vLLM, MLX (Apple Silicon)
 
 resources/          ← what monitors the machine
@@ -189,16 +190,22 @@ llm-valet/
 │   ├── config.py           # Settings loader (config.yaml or env vars)
 │   ├── providers/
 │   │   ├── base.py         # LLMProvider ABC + ProviderStatus dataclass
-│   │   └── ollama.py       # Ollama implementation (post-v1.0: LM Studio, vLLM, MLX)
+│   │   ├── ollama.py       # Ollama implementation
+│   │   └── llamacpp.py     # llama-server router; start/stop via svcmgr profile
 │   └── resources/
 │       ├── base.py         # ResourceCollector ABC, metric dataclasses, ThresholdEngine
 │       ├── macos.py        # macOS implementation
 │       ├── linux.py        # Linux implementation
 │       └── windows.py      # Windows implementation
 ├── svcmgr/
-│   ├── macos.py            # launchctl user agent management
-│   ├── linux.py            # systemd --user management
-│   └── windows.py          # Windows Service / sc.exe
+│   ├── base.py             # ServiceController. Providers hold this, not a platform module
+│   ├── proc.py             # Detached spawn. Backends choose POSIX or Windows flags
+│   ├── macos.py            # launchctl gui/<uid>, open -a, osascript
+│   ├── linux.py            # systemctl --user only
+│   ├── windows.py          # sc query/start/stop of an existing service. Never sc create
+│   └── profiles/
+│       ├── ollama.py       # App, Homebrew plist, user unit, or detached serve
+│       └── llamacpp.py     # Router argv. Optional valet-owned user unit
 ├── static/
 │   └── index.html          # Single-file WebUI
 ├── install/
@@ -321,6 +328,9 @@ class ProviderStatus:
     memory_used_mb: int | None
     size_vram_mb: int | None = None          # VRAM portion (Ollama /api/ps size_vram)
     loaded_context_length: int | None = None # active context window (Ollama /api/ps)
+    server_role: str | None = None           # llama-server "router" | "instance"
+    models_autoload: bool | None = None      # llama-server router autoload flag
+    memory_supported: bool | None = None     # True when --models-memory-margin is reporting
 
 @dataclass
 class ModelInfo:
@@ -329,6 +339,7 @@ class ModelInfo:
     context_length: int | None
 
 class LLMProvider(ABC):
+    def validate_model_name(self, name: str) -> bool: ...  # Ollama alphabet; llama.cpp overrides
     @abstractmethod
     async def start(self) -> bool: ...
     @abstractmethod
@@ -353,7 +364,7 @@ class LLMProvider(ABC):
     async def pull_model(self, model_name: str) -> bool: ...
 ```
 
-The active provider is selected from config (`provider: ollama`) and injected as a FastAPI dependency. `api.py` never imports a concrete provider directly.
+The active provider is selected from config (`provider: ollama` or `provider: llamacpp`) inside `_build_provider()`. Route handlers depend on `LLMProvider` only. Default provider remains `ollama`.
 
 ### Watchdog (`watchdog.py`)
 
@@ -411,7 +422,8 @@ State machine: `RUNNING → PAUSING → PAUSED → RESUMING → RUNNING` (plus `
 | POST | `/resume` | Manual resume |
 | GET | `/models` | List models available in the provider |
 | POST | `/load` | Load a specific model by name |
-| DELETE | `/models/{model_name}` | Delete a model from the provider |
+| DELETE | `/models?model=` | Delete a model. Query form so ids that contain `/` survive routing |
+| DELETE | `/models/{model_name}` | Delete a slash-free model name (kept for existing clients) |
 | POST | `/models/pull` | Pull a model from the provider registry |
 | POST | `/start` | Full service start |
 | POST | `/stop` | Graceful service shutdown |
@@ -430,6 +442,9 @@ Single file, no framework, no build step. Dark monospace theme.
 - Last action log: reason string from last watchdog state transition
 - Threshold sliders: PUT to `/config` on change
 - Manual buttons: PAUSE / RESUME / STOP / START
+- Provider badge from `/status` (`OLLAMA` or `LLAMA.CPP`)
+- llama.cpp disables the context dropdown. Context is `llama_ctx_size` (`--ctx-size`) at router start
+- Model delete calls `DELETE /models?model=`
 - All dynamic values via `element.textContent` — never `innerHTML`
 
 ## Stack
@@ -461,7 +476,7 @@ Cross-origin JS hits the API.
 
 **T4 — Command Injection**
 Model names interpolated into subprocess calls.
-- Mitigation: `subprocess.run(["ollama", "stop", model_name], shell=False, ...)` always. Model names validated against `^[a-zA-Z0-9:._-]+$`.
+- Mitigation: `subprocess` argv lists with `shell=False` always. Each provider validates names: Ollama `^[a-zA-Z0-9:._-]{1,200}$`; llama.cpp `^[A-Za-z0-9_.:/+-]{1,256}$` and still rejects `..`, a leading `/`, and `//`.
 
 **T5 — WebUI XSS**
 API-sourced data rendered via `innerHTML` executes JS.
@@ -469,11 +484,11 @@ API-sourced data rendered via `innerHTML` executes JS.
 
 **T6 — SSRF via Provider URL**
 Configurable provider URL redirected to internal services.
-- Mitigation: Validate scheme (`http`/`https`) + host (localhost / RFC1918 only).
+- Mitigation: Validate scheme (`http`/`https`) + host (localhost / RFC1918 only) for both `ollama_url` and `llama_url`.
 
 **T7 — Privilege Escalation**
 Managing root-owned system services.
-- Mitigation: User-level services only. Never run as root.
+- Mitigation: User-level services only. Never run as root. `systemctl` is always `--user`. launchd domain is `gui/<uid>`. Windows never calls `sc create`. The optional llama.cpp unit is valet-owned (`com.legionforge.llm-valet.llama-server` / `llm-valet-llama-server.service`). Its API key is `LLAMA_API_KEY` in the unit environment, mode `0600`, and is not an argv entry.
 
 **T8 — Config File Permissions**
 API key in world-readable config.
@@ -513,23 +528,45 @@ subprocess.run(f"ollama stop {model_name}", shell=True)
 
 ## Key Implementation Notes
 
+### llama.cpp (`providers/llamacpp.py`)
+
+`provider: llamacpp` talks HTTP to a llama-server process in router mode. It does not link libllama, edit presets, or proxy inference. Start and stop go through `svcmgr/profiles/llamacpp.py`. This is in tree and is not a version bump. Default provider stays `ollama`.
+
+- Pause posts `/models/unload` for every loaded, loading, and sleeping model, then polls. An empty catalog is success. A server whose `/props` role is not `router` returns false. Stopping the process is stop, not pause.
+- `GET /health` is public liveness. It does not mean a model is loaded. Status reads `GET /props` with no model query, then `GET /models`. Never `GET /props?model=` or `/slots` — those can autoload. A 401 is logged once per streak as an API-key rejection and is not an empty catalog.
+- Durable pause requires `--no-models-autoload`. There is no runtime toggle. `start()` always passes that flag. If autoload is already on, unload still runs and a warning is logged.
+- `POST /models/load` accepts only `{"model"}`. `num_ctx` is ignored. Memory fields stay null unless the router was started with `--models-memory-margin`. File size is not reported; `ModelInfo.size_mb` is 0.
+- `start` and `stop` run only when `llama_url` is loopback. The controller spawns a fixed argv (`shell=False`, never `-m`, `--hf`, or `--api-key`). `LLAMA_API_KEY` carries the key. With `llama_manage_service: false` (default) there is no unit file, and stop signals the process listening on that port named `llama-server` or `llama-server.exe`. `true` writes a valet-owned user unit on macOS (`KeepAlive`, stopped with `bootout`) and Linux (`Restart=on-failure`, `systemctl --user`). Windows logs that a user service cannot be installed and spawns. A remote URL is HTTP-only: do not kill a local process because of it. `force_pause` kills child `llama-server` processes, not the router, then unloads over HTTP.
+- `llama_api_key` is the router's Bearer token. It is not valet's `api_key` and is never logged. Neither is the binary path. A key written into a unit must match `^[A-Za-z0-9._~+/-]{1,256}$`.
+
+### svcmgr extension rule
+
+Backends (`macos.py`, `linux.py`, `windows.py`) know OS mechanisms and no product names. A profile returns an `AppUnit`, `LaunchdUnit`, `SystemdUserUnit`, `WindowsService`, or a `SpawnRequest`. `ServiceController` starts the unit when it exists, otherwise spawns. `stop()` returns false when nothing is managed so the provider may signal. It does not signal itself.
+
+A new provider adds `svcmgr/profiles/<name>.py` and constructs a controller in that provider. Edit a backend only for a new OS mechanism (for example Task Scheduler). That mechanism stays user-level, `shell=False`, with no secret in argv or logs. Copying `macos.py` per provider is the failure this split prevents.
+
+Ollama's `start_service()` / `stop_service()` shims remain and delegate to `profiles/ollama.py`. macOS stop still returns true when Ollama is not installed. Linux and Windows return false so `ollama.py` can fall back to psutil. If `start_service` raises, `_svcmgr_start()` still returns true and the health poll decides.
+- Resume loads one model: configured `model_name`, else the last model this process unloaded or loaded, else the only catalog id.
+
 ### Ollama Variant Detection (Do This First)
 
 macOS has two Ollama install paths with different plist locations:
 - **App**: `/Applications/Ollama.app` — check this first
 - **Brew CLI**: `~/Library/LaunchAgents/com.ollama.ollama.plist`
 
-`svcmgr/macos.py` must branch on which variant is present.
+`svcmgr/profiles/ollama.py` checks the app bundle first, then `homebrew.mxcl.ollama.plist`, then `com.ollama.ollama.plist`. The macOS backend only runs `launchctl` in `gui/<uid>`.
 
 ### Graceful Stop Sequence
 
 ```
-1. provider.pause()             # unload model cleanly first
-2. SIGTERM to provider process
-3. Poll health_check() until False, timeout=30s
-4. SIGKILL if still alive
-5. platform.stop_service()      # prevent respawn
+1. provider.pause()                 # unload model cleanly first
+2. ServiceController.stop()         # bootout / systemctl --user / sc stop when a user unit exists
+3. If that returned false, SIGTERM the matched process
+4. Poll health_check() until False, timeout=30s
+5. SIGKILL if still alive
 ```
+
+Step 2 is what stops a KeepAlive or Restart job from respawning the process. A raw signal is only the fallback.
 
 ### Logging
 

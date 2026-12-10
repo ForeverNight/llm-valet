@@ -35,10 +35,10 @@ and mitigations are documented in [`CLAUDE.md`](CLAUDE.md) (T1–T8). In brief:
 | Unauthenticated service control | `X-API-Key` required for all non-localhost access |
 | DNS rebinding | `TrustedHostMiddleware` allowlist |
 | CORS wildcard | `allow_origins` is config-only, never `"*"` |
-| Command injection via model names | `^[a-zA-Z0-9:._-]+$` validation; `shell=False` everywhere |
-| SSRF via provider URL | `ollama_url` validated to localhost/RFC1918 on load |
+| Command injection via model names | Provider-specific name checks; `shell=False` everywhere. No free-form server arguments |
+| SSRF via provider URL | `ollama_url` and `llama_url` validated to localhost/RFC1918 on load |
 | XSS via WebUI | `textContent` only — no `innerHTML` for API-sourced data |
-| Privilege escalation | User-level services only; startup exits if run as root |
+| Privilege escalation | User-level services only; startup exits if run as root. Valet writes only its own llama.cpp unit, with the API key in the unit environment rather than argv |
 | Config file exposure | `chmod 0600` enforced on every write to `config.yaml` |
 
 ## Security Defaults

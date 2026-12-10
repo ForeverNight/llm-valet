@@ -53,6 +53,15 @@ class Settings:
     # Provider
     provider: str = "ollama"
     ollama_url: str = "http://127.0.0.1:11434"
+    # llama.cpp (llama-server router). Ignored unless provider is "llamacpp".
+    llama_url: str = "http://127.0.0.1:9931"
+    llama_server_bin: str | None = None
+    llama_models_dir: str | None = None
+    llama_api_key: str = ""
+    llama_ctx_size: int | None = None
+    llama_n_gpu_layers: int | None = None
+    llama_memory_margin_mib: int = 1024
+    llama_manage_service: bool = False
     model_name: str | None = None
     # Auth
     api_key: str = ""
@@ -158,6 +167,8 @@ def _apply_yaml(settings: Settings, raw: dict[str, Any]) -> None:
                 extra={"url": url},
             )
 
+    _apply_llama(settings, raw)
+
     if "cors_origins" in raw:
         settings.cors_origins = [str(x) for x in raw["cors_origins"]]
     if "extra_allowed_hosts" in raw:
@@ -205,6 +216,78 @@ def _apply_yaml(settings: Settings, raw: dict[str, Any]) -> None:
                 setattr(settings.thresholds, key, value)
 
 
+def _apply_llama(settings: Settings, raw: dict[str, Any]) -> None:
+    """Apply llama.cpp keys. Invalid values are logged and left at the default."""
+    if "llama_url" in raw:
+        url = str(raw["llama_url"])
+        if _validate_provider_url(url):
+            settings.llama_url = url
+        else:
+            logger.warning(
+                "llama_url rejected — must be http(s) to localhost or RFC1918 address",
+                extra={"url": url},
+            )
+
+    if "llama_api_key" in raw and raw["llama_api_key"] is not None:
+        settings.llama_api_key = str(raw["llama_api_key"])
+
+    if "llama_server_bin" in raw and raw["llama_server_bin"] not in (None, ""):
+        bin_path = Path(str(raw["llama_server_bin"])).expanduser()
+        # Reject anything that is not a regular file. Do not log the path.
+        if bin_path.is_file():
+            settings.llama_server_bin = str(bin_path)
+        else:
+            logger.warning("llama_server_bin rejected — not an existing file")
+
+    if "llama_models_dir" in raw and raw["llama_models_dir"] not in (None, ""):
+        raw_dir = str(raw["llama_models_dir"])
+        # ".." is rejected before resolve() so a traversal cannot land on a real directory.
+        if ".." in Path(raw_dir).parts:
+            logger.warning("llama_models_dir rejected — path must not contain '..'")
+        else:
+            models_dir = Path(raw_dir).expanduser()
+            if models_dir.is_dir():
+                settings.llama_models_dir = str(models_dir.resolve())
+            else:
+                logger.warning("llama_models_dir rejected — not an existing directory")
+
+    _take_optional_int(settings, raw, "llama_ctx_size", minimum=512)
+    _take_optional_int(settings, raw, "llama_n_gpu_layers", minimum=0)
+
+    if "llama_memory_margin_mib" in raw:
+        margin = raw["llama_memory_margin_mib"]
+        if isinstance(margin, bool) or not isinstance(margin, int) or margin < 0:
+            logger.warning("llama_memory_margin_mib rejected — must be an integer >= 0")
+        else:
+            settings.llama_memory_margin_mib = margin
+
+    if "llama_manage_service" in raw:
+        flag = raw["llama_manage_service"]
+        if isinstance(flag, bool):
+            settings.llama_manage_service = flag
+        else:
+            logger.warning("llama_manage_service rejected — must be a boolean")
+
+
+def _take_optional_int(settings: Settings, raw: dict[str, Any], key: str, *, minimum: int) -> None:
+    """Set an optional int field. None clears it. Invalid values keep the default."""
+    if key not in raw:
+        return
+    value = raw[key]
+    parsed: int | None
+    if value is None:
+        parsed = None
+    elif isinstance(value, bool) or not isinstance(value, int) or value < minimum:
+        logger.warning("%s rejected — must be an integer >= %d or null", key, minimum)
+        return
+    else:
+        parsed = value
+    if key == "llama_ctx_size":
+        settings.llama_ctx_size = parsed
+    elif key == "llama_n_gpu_layers":
+        settings.llama_n_gpu_layers = parsed
+
+
 def _apply_env_overrides(settings: Settings) -> None:
     if val := os.environ.get("LLM_VALET_HOST"):
         settings.host = val
@@ -231,6 +314,14 @@ def _save_settings(settings: Settings) -> None:
         "port": settings.port,
         "provider": settings.provider,
         "ollama_url": settings.ollama_url,
+        "llama_url": settings.llama_url,
+        "llama_server_bin": settings.llama_server_bin,
+        "llama_models_dir": settings.llama_models_dir,
+        "llama_api_key": settings.llama_api_key,
+        "llama_ctx_size": settings.llama_ctx_size,
+        "llama_n_gpu_layers": settings.llama_n_gpu_layers,
+        "llama_memory_margin_mib": settings.llama_memory_margin_mib,
+        "llama_manage_service": settings.llama_manage_service,
         "model_name": settings.model_name,
         "api_key": settings.api_key,
         "key_acknowledged": settings.key_acknowledged,

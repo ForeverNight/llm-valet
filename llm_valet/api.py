@@ -4,7 +4,6 @@ import ipaddress
 import logging
 import logging.handlers
 import os
-import re
 import socket
 import sys
 import time
@@ -22,6 +21,7 @@ from starlette.middleware.base import RequestResponseEndpoint
 
 from llm_valet.config import Settings, load_settings
 from llm_valet.providers.base import LLMProvider, ModelInfo, ProviderStatus
+from llm_valet.providers.llamacpp import LlamaCppProvider
 from llm_valet.providers.ollama import OllamaProvider
 from llm_valet.resources.base import ResourceCollector, SystemMetrics
 from llm_valet.watchdog import Watchdog
@@ -30,20 +30,22 @@ logger = logging.getLogger(__name__)
 
 _VERSION = "1.0.0"
 
-# T4 — model names are passed to Ollama CLI/API; only safe characters allowed.
-# Prevents injection even though shell=False is enforced throughout.
-# Length cap (200) guards against DoS via oversized strings in logs/API calls.
-_MODEL_RE = re.compile(r"^[a-zA-Z0-9:._-]{1,200}$")
-
 # Prevents memory-pressure DoS via enormous JSON bodies on mutation endpoints.
 _MAX_BODY_BYTES = 64 * 1024  # 64 KB
 # Minimum free disk space required before accepting a model pull request.
 _MIN_FREE_MB = 5 * 1024  # 5 GB
 
 
-def _validate_model_name(name: str) -> None:
-    if not _MODEL_RE.match(name):
+def _validate_model_name(provider: LLMProvider, name: str) -> None:
+    # The provider owns the alphabet. Ollama rejects '/'; llama.cpp catalog ids need it.
+    if not provider.validate_model_name(name):
         raise HTTPException(status_code=422, detail="invalid model name")
+
+
+def _provider_endpoint(settings: Settings) -> str:
+    if settings.provider == "llamacpp":
+        return settings.llama_url
+    return settings.ollama_url
 
 
 class _RateLimiter:
@@ -376,7 +378,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         return {
             "provider": {
                 **provider_status.__dict__,
-                "endpoint": settings.ollama_url,
+                "name": settings.provider,
+                "endpoint": _provider_endpoint(settings),
                 "overcommit": overcommit,
             },
             "metrics": _metrics_to_dict(metrics),
@@ -465,7 +468,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         model_name = body.get("model", "")
         if not isinstance(model_name, str) or not model_name:
             raise HTTPException(status_code=422, detail="model field required")
-        _validate_model_name(model_name)
+        _validate_model_name(p, model_name)
         raw_ctx = body.get("num_ctx")
         num_ctx: int | None = None
         if raw_ctx is not None:
@@ -477,14 +480,25 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             w.notify_manual_resume()
         return {"ok": success, "action": "load", "model": model_name, "num_ctx": num_ctx}
 
+    @app.delete("/models")
+    async def delete_model_query(
+        _: Auth,
+        p: Annotated[LLMProvider, Depends(get_provider)],
+        model: str,
+    ) -> dict[str, Any]:
+        """Delete a model. Query form so catalog ids that contain '/' survive routing."""
+        _validate_model_name(p, model)
+        success = await p.delete_model(model)
+        return {"ok": success, "action": "delete", "model": model}
+
     @app.delete("/models/{model_name}")
     async def delete_model(
         _: Auth,
         model_name: str,
         p: Annotated[LLMProvider, Depends(get_provider)],
     ) -> dict[str, Any]:
-        """Delete a locally stored model."""
-        _validate_model_name(model_name)
+        """Delete a locally stored model. Names containing '/' must use the query form."""
+        _validate_model_name(p, model_name)
         success = await p.delete_model(model_name)
         return {"ok": success, "action": "delete", "model": model_name}
 
@@ -501,7 +515,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         model_name = body.get("model", "")
         if not isinstance(model_name, str) or not model_name:
             raise HTTPException(status_code=422, detail="model field required")
-        _validate_model_name(model_name)
+        _validate_model_name(p, model_name)
         # Guard against disk exhaustion — large models can fill the drive mid-download
         # and corrupt Ollama's model index. Require at least 5 GB free before starting.
         disk = c.collect().disk
@@ -601,6 +615,18 @@ def _build_provider(settings: Settings) -> LLMProvider:
         return OllamaProvider(
             base_url=settings.ollama_url,
             model_name=settings.model_name,
+        )
+    if settings.provider == "llamacpp":
+        return LlamaCppProvider(
+            base_url=settings.llama_url,
+            model_name=settings.model_name,
+            api_key=settings.llama_api_key,
+            server_bin=settings.llama_server_bin,
+            models_dir=settings.llama_models_dir,
+            ctx_size=settings.llama_ctx_size,
+            n_gpu_layers=settings.llama_n_gpu_layers,
+            memory_margin_mib=settings.llama_memory_margin_mib,
+            manage_service=settings.llama_manage_service,
         )
     raise ValueError(f"Unknown provider: {settings.provider!r}")
 
